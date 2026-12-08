@@ -14,7 +14,6 @@ TIMEZONE = ZoneInfo("Asia/Hong_Kong")
 # Landscape (1600x1200) for reTerminal E1004
 WIDTH = 1600
 HEIGHT = 1200
-OUTPUT_FILE = "calendar.png"
 
 # Timeline bounds (24-hour format)
 START_HOUR = 8   # 08:00
@@ -24,25 +23,25 @@ TOTAL_MINUTES = (END_HOUR - START_HOUR) * 60
 # Spectra 6 high-contrast palette (Red, Blue, Green, Yellow)
 CALENDARS = [
     {
-        "name": "👧",
+        "name": "Estrina",
         "color": "#E53935",
         "text_color": "#FFFFFF",
         "url": os.getenv("CAL_1_URL", ""),
     },
     {
-        "name": "👶",
+        "name": "Lorenz",
         "color": "#004CFF",
         "text_color": "#FFFFFF",
         "url": os.getenv("CAL_2_URL", ""),
     },
     {
-        "name": "E",
+        "name": "Emily",
         "color": "#1DB954",
         "text_color": "#FFFFFF",
         "url": os.getenv("CAL_3_URL", ""),
     },
     {
-        "name": "L",
+        "name": "Louis",
         "color": "#FFD800",
         "text_color": "#000000",
         "url": os.getenv("CAL_4_URL", ""),
@@ -50,9 +49,9 @@ CALENDARS = [
 ]
 
 
-def get_week_bounds(now: datetime):
-    """Returns Monday 00:00 and next Monday 00:00 for the current week."""
-    monday = (now - timedelta(days=now.weekday())).date()
+def get_week_bounds(now: datetime, week_offset: int = 0):
+    """Returns Monday 00:00 and next Monday 00:00 for the target week."""
+    monday = (now - timedelta(days=now.weekday())).date() + timedelta(weeks=week_offset)
     start_dt = datetime.combine(monday, time.min, tzinfo=TIMEZONE)
     end_dt = start_dt + timedelta(days=7)
     return monday, start_dt, end_dt
@@ -64,31 +63,35 @@ def to_local_dt(dt_val: datetime) -> datetime:
     return dt_val.astimezone(TIMEZONE)
 
 
-def fetch_week_events(monday: date, start_dt: datetime, end_dt: datetime):
-    all_day_by_day = {monday + timedelta(days=i): [] for i in range(7)}
-    timed_by_day = {monday + timedelta(days=i): [] for i in range(7)}
-
+def load_calendars():
+    """Fetches and parses each .ics feed once so both weeks share the download."""
+    loaded = []
     for cal_cfg in CALENDARS:
         url = cal_cfg["url"].strip()
         if not url:
             print(f"Skipping {cal_cfg['name']}: no URL provided.")
             continue
-
         try:
             resp = requests.get(url, timeout=20)
             resp.raise_for_status()
             cal = icalendar.Calendar.from_ical(resp.content)
-            events = recurring_ical_events.of(cal).between(start_dt, end_dt)
+            loaded.append((cal_cfg, cal))
         except Exception as exc:
             print(f"Warning: failed to load {cal_cfg['name']}: {exc}")
-            continue
+    return loaded
 
+
+def extract_week_events(loaded_cals: list, monday: date, start_dt: datetime, end_dt: datetime):
+    all_day_by_day = {monday + timedelta(days=i): [] for i in range(7)}
+    timed_by_day = {monday + timedelta(days=i): [] for i in range(7)}
+
+    for cal_cfg, cal in loaded_cals:
+        events = recurring_ical_events.of(cal).between(start_dt, end_dt)
         for ev in events:
             summary = str(ev.get("SUMMARY", "(No title)")).strip()
             dtstart = ev.get("DTSTART").dt
             dtend = ev.get("DTEND").dt if ev.get("DTEND") else None
 
-            # All-day events (date without time)
             if isinstance(dtstart, date) and not isinstance(dtstart, datetime):
                 ev_start_date = dtstart
                 ev_end_date = dtend - timedelta(days=1) if isinstance(dtend, date) else dtstart
@@ -105,23 +108,14 @@ def fetch_week_events(monday: date, start_dt: datetime, end_dt: datetime):
                     cur += timedelta(days=1)
             else:
                 local_start = to_local_dt(dtstart)
-                if isinstance(dtend, datetime):
-                    local_end = to_local_dt(dtend)
-                else:
-                    local_end = local_start + timedelta(hours=1)
-
+                local_end = to_local_dt(dtend) if isinstance(dtend, datetime) else local_start + timedelta(hours=1)
                 if local_end <= local_start:
                     local_end = local_start + timedelta(hours=1)
 
                 ev_date = local_start.date()
                 if ev_date in timed_by_day:
                     start_mins = local_start.hour * 60 + local_start.minute
-                    # If event crosses midnight, cap visual end at END_HOUR
-                    if local_end.date() > ev_date:
-                        end_mins = END_HOUR * 60
-                    else:
-                        end_mins = local_end.hour * 60 + local_end.minute
-
+                    end_mins = END_HOUR * 60 if local_end.date() > ev_date else (local_end.hour * 60 + local_end.minute)
                     timed_by_day[ev_date].append(
                         {
                             "title": summary,
@@ -146,27 +140,22 @@ def layout_day_events(events: list) -> list:
 
     positioned = []
     for ev in events:
-        # Clamp start so early/late events stay visible on the 08:00-19:00 grid
         vis_start = max(scale_start, min(ev["start_mins"], scale_end - 45))
         duration = max(45, ev["end_mins"] - ev["start_mins"])
         vis_end = min(scale_end, vis_start + duration)
-
-        top_pct = (vis_start - scale_start) / TOTAL_MINUTES * 100
-        height_pct = (vis_end - vis_start) / TOTAL_MINUTES * 100
 
         positioned.append(
             {
                 **ev,
                 "vis_start": vis_start,
                 "vis_end": vis_end,
-                "top_pct": top_pct,
-                "height_pct": height_pct,
+                "top_pct": (vis_start - scale_start) / TOTAL_MINUTES * 100,
+                "height_pct": (vis_end - vis_start) / TOTAL_MINUTES * 100,
                 "col": 0,
                 "total_cols": 1,
             }
         )
 
-    # Simple overlap grouping so concurrent events sit side-by-side
     clusters = []
     for ev in positioned:
         placed = False
@@ -198,10 +187,10 @@ def layout_day_events(events: list) -> list:
     return positioned
 
 
-def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: dict) -> str:
+def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: dict, week_label: str) -> str:
     sunday = monday + timedelta(days=6)
     week_range = f"{monday.strftime('%b %d')} – {sunday.strftime('%b %d, %Y')}"
-    updated_str = now.strftime("Updated %a %H:%M")
+    updated_str = f"{week_label} • Updated {now.strftime('%a %H:%M')}"
 
     has_any_all_day = any(len(v) > 0 for v in all_day_by_day.values())
 
@@ -215,18 +204,13 @@ def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: 
         for c in CALENDARS
     )
 
-    # Time axis labels (08:00 to 19:00)
     time_labels_html = []
     hour_lines_html = []
     for h in range(START_HOUR, END_HOUR + 1):
         pct = ((h - START_HOUR) * 60 / TOTAL_MINUTES) * 100
         if h < END_HOUR:
-            time_labels_html.append(
-                f'<div class="time-label" style="top:{pct:.2f}%;">{h:02d}:00</div>'
-            )
-            hour_lines_html.append(
-                f'<div class="hour-line" style="top:{pct:.2f}%;"></div>'
-            )
+            time_labels_html.append(f'<div class="time-label" style="top:{pct:.2f}%;">{h:02d}:00</div>')
+            hour_lines_html.append(f'<div class="hour-line" style="top:{pct:.2f}%;"></div>')
 
     day_headers_html = []
     all_day_cells_html = []
@@ -234,7 +218,6 @@ def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: 
 
     for i in range(7):
         d = monday + timedelta(days=i)
-
         day_headers_html.append(
             f"""
             <div class="day-header">
@@ -349,8 +332,6 @@ def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: 
     border: 2px solid #000000;
     display: inline-block;
   }}
-
-  /* Shared 8-column grid: 76px time axis + 7 equal days */
   .days-header-row,
   .all-day-row,
   .timeline-grid {{
@@ -358,7 +339,6 @@ def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: 
     grid-template-columns: 76px repeat(7, 1fr);
     width: 100%;
   }}
-
   .days-header-row {{
     border-bottom: 3px solid #000000;
     flex-shrink: 0;
@@ -385,7 +365,6 @@ def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: 
     font-weight: 900;
     line-height: 1.05;
   }}
-
   .all-day-row {{
     border-bottom: 2px solid #000000;
     flex-shrink: 0;
@@ -407,7 +386,6 @@ def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: 
     gap: 4px;
   }}
   .all-day-cell:last-child {{ border-right: none; }}
-
   .timeline-grid {{
     flex: 1;
     position: relative;
@@ -439,7 +417,6 @@ def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: 
     opacity: 0.35;
     pointer-events: none;
   }}
-
   .event {{
     border: 2px solid #000000;
     overflow: hidden;
@@ -498,18 +475,26 @@ def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: 
 
 def main():
     now = datetime.now(TIMEZONE)
-    monday, start_dt, end_dt = get_week_bounds(now)
-    all_day_by_day, timed_by_day = fetch_week_events(monday, start_dt, end_dt)
-    html_content = build_html(now, monday, all_day_by_day, timed_by_day)
+    loaded_cals = load_calendars()
+
+    targets = [
+        (0, "This Week", "calendar.png"),
+        (1, "Next Week", "calendar_next.png"),
+    ]
 
     with sync_playwright() as p:
         browser = p.chromium.launch()
         page = browser.new_page(viewport={"width": WIDTH, "height": HEIGHT})
-        page.set_content(html_content, wait_until="load")
-        page.screenshot(path=OUTPUT_FILE, full_page=False)
-        browser.close()
 
-    print(f"Saved {OUTPUT_FILE} ({WIDTH}x{HEIGHT})")
+        for offset, label, filename in targets:
+            monday, start_dt, end_dt = get_week_bounds(now, week_offset=offset)
+            all_day_by_day, timed_by_day = extract_week_events(loaded_cals, monday, start_dt, end_dt)
+            html_content = build_html(now, monday, all_day_by_day, timed_by_day, label)
+            page.set_content(html_content, wait_until="load")
+            page.screenshot(path=filename, full_page=False)
+            print(f"Saved {filename} ({WIDTH}x{HEIGHT})")
+
+        browser.close()
 
 
 if __name__ == "__main__":
