@@ -1,0 +1,58 @@
+name: Update E-Ink Calendar
+
+on:
+  schedule:
+    # Runs every 6 hours (00:00, 06:00, 12:00, 18:00 UTC)
+    - cron: "0 */6 * * *"
+  workflow_dispatch: # Allows manual runs from the Actions tab
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and Chromium
+        run: |
+          pip install -r requirements.txt
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Generate calendar image
+        env:
+          CAL_1_URL: ${{ secrets.CAL_1_URL }}
+          CAL_2_URL: ${{ secrets.CAL_2_URL }}
+          CAL_3_URL: ${{ secrets.CAL_3_URL }}
+          CAL_4_URL: ${{ secrets.CAL_4_URL }}
+        run: |
+          python generate_calendar.py
+          mkdir -p _site
+          cp calendar.png _site/calendar.png
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: "_site"
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
