@@ -47,6 +47,7 @@ jobs:
           python generate_calendar.py
           mkdir -p _site
           cp calendar.png _site/calendar.png
+          cp calendar_next.png _site/calendar_next.png
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v5
