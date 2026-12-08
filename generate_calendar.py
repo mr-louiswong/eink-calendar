@@ -23,25 +23,25 @@ TOTAL_MINUTES = (END_HOUR - START_HOUR) * 60
 # Spectra 6 high-contrast palette (Red, Blue, Green, Yellow)
 CALENDARS = [
     {
-        "name": "Estrina",
+        "name": "👧",
         "color": "#E53935",
         "text_color": "#FFFFFF",
         "url": os.getenv("CAL_1_URL", ""),
     },
     {
-        "name": "Lorenz",
+        "name": "👶",
         "color": "#004CFF",
         "text_color": "#FFFFFF",
         "url": os.getenv("CAL_2_URL", ""),
     },
     {
-        "name": "Emily",
+        "name": "E",
         "color": "#1DB954",
         "text_color": "#FFFFFF",
         "url": os.getenv("CAL_3_URL", ""),
     },
     {
-        "name": "Louis",
+        "name": "L",
         "color": "#FFD800",
         "text_color": "#000000",
         "url": os.getenv("CAL_4_URL", ""),
