@@ -1,9 +1,9 @@
 name: Update E-Ink Calendar
 
 on:
-    schedule:
+  schedule:
     - cron: "0 0-15,23 * * *"
-    workflow_dispatch: # Allows manual runs from the Actions tab
+  workflow_dispatch: # Allows manual runs from the Actions tab
 
 permissions:
   contents: read
