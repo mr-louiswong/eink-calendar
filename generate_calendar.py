@@ -644,4 +644,20 @@ def main():
         now,
         start_date,
         all_day_by_day,
-        timed_by
+        timed_by_day,
+        next_start=next_start,
+        next_all_day=next_all_day,
+        next_timed=next_timed,
+    )
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": WIDTH, "height": HEIGHT})
+        page.set_content(html_content, wait_until="load")
+        page.screenshot(path="calendar.png", full_page=False)
+        print(f"Saved calendar.png ({WIDTH}x{HEIGHT})")
+        browser.close()
+
+
+if __name__ == "__main__":
+    main()
