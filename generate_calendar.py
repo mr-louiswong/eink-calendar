@@ -11,6 +11,11 @@ from playwright.sync_api import sync_playwright
 # --- CONFIGURATION ---
 TIMEZONE = ZoneInfo("Asia/Hong_Kong")
 
+# Layout switches (change True/False anytime)
+ROLLING_7_DAYS = False       # False = Mon–Sun week | True = 7 days starting from Today
+SHOW_NEXT_WEEK_STRIP = True  # True = compact 7-day preview strip along the bottom
+MAX_NEXT_WEEK_ITEMS = 4      # Max events shown per day in the bottom strip
+
 # Landscape (1600x1200) for reTerminal E1004
 WIDTH = 1600
 HEIGHT = 1200
@@ -49,14 +54,6 @@ CALENDARS = [
 ]
 
 
-def get_week_bounds(now: datetime, week_offset: int = 0):
-    """Returns Monday 00:00 and next Monday 00:00 for the target week."""
-    monday = (now - timedelta(days=now.weekday())).date() + timedelta(weeks=week_offset)
-    start_dt = datetime.combine(monday, time.min, tzinfo=TIMEZONE)
-    end_dt = start_dt + timedelta(days=7)
-    return monday, start_dt, end_dt
-
-
 def to_local_dt(dt_val: datetime) -> datetime:
     if dt_val.tzinfo is None:
         return dt_val.replace(tzinfo=TIMEZONE)
@@ -64,7 +61,7 @@ def to_local_dt(dt_val: datetime) -> datetime:
 
 
 def load_calendars():
-    """Fetches and parses each .ics feed once so both weeks share the download."""
+    """Fetches and parses each .ics feed once."""
     loaded = []
     for cal_cfg in CALENDARS:
         url = cal_cfg["url"].strip()
@@ -81,9 +78,12 @@ def load_calendars():
     return loaded
 
 
-def extract_week_events(loaded_cals: list, monday: date, start_dt: datetime, end_dt: datetime):
-    all_day_by_day = {monday + timedelta(days=i): [] for i in range(7)}
-    timed_by_day = {monday + timedelta(days=i): [] for i in range(7)}
+def extract_range_events(loaded_cals: list, start_date: date, num_days: int = 7):
+    start_dt = datetime.combine(start_date, time.min, tzinfo=TIMEZONE)
+    end_dt = start_dt + timedelta(days=num_days)
+
+    all_day_by_day = {start_date + timedelta(days=i): [] for i in range(num_days)}
+    timed_by_day = {start_date + timedelta(days=i): [] for i in range(num_days)}
 
     for cal_cfg, cal in loaded_cals:
         events = recurring_ical_events.of(cal).between(start_dt, end_dt)
@@ -95,8 +95,8 @@ def extract_week_events(loaded_cals: list, monday: date, start_dt: datetime, end
             if isinstance(dtstart, date) and not isinstance(dtstart, datetime):
                 ev_start_date = dtstart
                 ev_end_date = dtend - timedelta(days=1) if isinstance(dtend, date) else dtstart
-                cur = max(ev_start_date, monday)
-                last = min(ev_end_date, monday + timedelta(days=6))
+                cur = max(ev_start_date, start_date)
+                last = min(ev_end_date, start_date + timedelta(days=num_days - 1))
                 while cur <= last:
                     all_day_by_day[cur].append(
                         {
@@ -119,6 +119,7 @@ def extract_week_events(loaded_cals: list, monday: date, start_dt: datetime, end
                     timed_by_day[ev_date].append(
                         {
                             "title": summary,
+                            "start_str": local_start.strftime("%H:%M"),
                             "time_str": f"{local_start.strftime('%H:%M')}–{local_end.strftime('%H:%M')}",
                             "start_mins": start_mins,
                             "end_mins": max(end_mins, start_mins + 30),
@@ -187,10 +188,74 @@ def layout_day_events(events: list) -> list:
     return positioned
 
 
-def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: dict, week_label: str) -> str:
-    sunday = monday + timedelta(days=6)
-    week_range = f"{monday.strftime('%b %d')} – {sunday.strftime('%b %d, %Y')}"
-    updated_str = f"{week_label} • Updated {now.strftime('%a %H:%M')}"
+def build_next_week_strip(next_start: date, next_all_day: dict, next_timed: dict) -> str:
+    cells_html = []
+    for i in range(7):
+        d = next_start + timedelta(days=i)
+        items = []
+        for ev in next_all_day.get(d, []):
+            items.append({"is_all_day": True, **ev})
+        for ev in next_timed.get(d, []):
+            items.append({"is_all_day": False, **ev})
+
+        if len(items) > MAX_NEXT_WEEK_ITEMS:
+            visible = items[: MAX_NEXT_WEEK_ITEMS - 1]
+            overflow = len(items) - len(visible)
+        else:
+            visible = items
+            overflow = 0
+
+        item_divs = []
+        for item in visible:
+            title = html.escape(item["title"])
+            if item["is_all_day"]:
+                item_divs.append(
+                    f'<div class="next-item all-day" style="background:{item["color"]}; color:{item["text_color"]};">{title}</div>'
+                )
+            else:
+                item_divs.append(
+                    f'<div class="next-item timed" style="border-left: 6px solid {item["color"]};">'
+                    f'<span class="next-time">{item["start_str"]}</span> {title}</div>'
+                )
+
+        if overflow > 0:
+            item_divs.append(f'<div class="next-more">+{overflow} more</div>')
+
+        cells_html.append(
+            f"""
+            <div class="next-day-cell">
+              <div class="next-day-header">{d.strftime('%a').upper()} {d.strftime('%d')}</div>
+              {''.join(item_divs)}
+            </div>
+            """
+        )
+
+    return f"""
+    <div class="next-week-row">
+      <div class="next-week-label">NEXT<br/>WEEK</div>
+      {''.join(cells_html)}
+    </div>
+    """
+
+
+def build_html(
+    now: datetime,
+    start_date: date,
+    all_day_by_day: dict,
+    timed_by_day: dict,
+    next_start: date | None = None,
+    next_all_day: dict | None = None,
+    next_timed: dict | None = None,
+) -> str:
+    today = now.date()
+    end_date = start_date + timedelta(days=6)
+    if start_date.year == end_date.year:
+        week_range = f"{start_date.strftime('%b %d')} – {end_date.strftime('%b %d, %Y')}"
+    else:
+        week_range = f"{start_date.strftime('%b %d, %Y')} – {end_date.strftime('%b %d, %Y')}"
+
+    mode_label = "Next 7 Days" if ROLLING_7_DAYS else "This Week"
+    updated_str = f"{mode_label} • Updated {now.strftime('%a %H:%M')}"
 
     has_any_all_day = any(len(v) > 0 for v in all_day_by_day.values())
 
@@ -217,10 +282,11 @@ def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: 
     day_timelines_html = []
 
     for i in range(7):
-        d = monday + timedelta(days=i)
+        d = start_date + timedelta(days=i)
+        header_cls = "day-header today" if d == today else "day-header"
         day_headers_html.append(
             f"""
-            <div class="day-header">
+            <div class="{header_cls}">
               <div class="day-name">{d.strftime('%a').upper()}</div>
               <div class="day-num">{d.strftime('%d')}</div>
             </div>
@@ -279,6 +345,12 @@ def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: 
         else ""
     )
 
+    next_week_row_html = (
+        build_next_week_strip(next_start, next_all_day or {}, next_timed or {})
+        if (SHOW_NEXT_WEEK_STRIP and next_start is not None)
+        else ""
+    )
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -296,7 +368,7 @@ def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: 
     overflow: hidden;
   }}
   .header {{
-    height: 100px;
+    height: 90px;
     padding: 0 32px;
     border-bottom: 4px solid #000000;
     display: flex;
@@ -305,12 +377,12 @@ def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: 
     flex-shrink: 0;
   }}
   .title-block h1 {{
-    font-size: 42px;
+    font-size: 40px;
     font-weight: 800;
     letter-spacing: -0.5px;
   }}
   .updated {{
-    font-size: 19px;
+    font-size: 18px;
     font-weight: 600;
     margin-top: 2px;
   }}
@@ -334,7 +406,8 @@ def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: 
   }}
   .days-header-row,
   .all-day-row,
-  .timeline-grid {{
+  .timeline-grid,
+  .next-week-row {{
     display: grid;
     grid-template-columns: 76px repeat(7, 1fr);
     width: 100%;
@@ -348,20 +421,25 @@ def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: 
     background: #FFFFFF;
   }}
   .day-header {{
-    padding: 12px 8px;
+    padding: 10px 8px;
     text-align: center;
     background: #FFFFFF;
     color: #000000;
     border-right: 2px solid #000000;
+    min-width: 0;
+  }}
+  .day-header.today {{
+    background: #000000;
+    color: #FFFFFF;
   }}
   .day-header:last-child {{ border-right: none; }}
   .day-name {{
-    font-size: 20px;
+    font-size: 19px;
     font-weight: 800;
     letter-spacing: 1px;
   }}
   .day-num {{
-    font-size: 38px;
+    font-size: 36px;
     font-weight: 900;
     line-height: 1.05;
   }}
@@ -384,6 +462,7 @@ def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: 
     display: flex;
     flex-direction: column;
     gap: 4px;
+    min-width: 0;
   }}
   .all-day-cell:last-child {{ border-right: none; }}
   .timeline-grid {{
@@ -407,6 +486,7 @@ def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: 
     position: relative;
     border-right: 2px solid #000000;
     height: 100%;
+    min-width: 0;
   }}
   .day-timeline:last-child {{ border-right: none; }}
   .hour-line {{
@@ -423,27 +503,95 @@ def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: 
   }}
   .event.all-day {{
     padding: 4px 8px;
-    font-size: 17px;
+    font-size: 16px;
     font-weight: 800;
+    white-space: nowrap;
+    text-overflow: ellipsis;
   }}
   .event.timed {{
     position: absolute;
     background: #FFFFFF;
-    padding: 5px 8px;
-    min-height: 54px;
+    padding: 4px 7px;
+    min-height: 48px;
     z-index: 2;
   }}
   .event-time {{
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 800;
     line-height: 1.15;
     margin-bottom: 2px;
   }}
   .event-title {{
-    font-size: 19px;
+    font-size: 18px;
     font-weight: 700;
     line-height: 1.15;
     word-wrap: break-word;
+  }}
+  .next-week-row {{
+    height: 192px;
+    border-top: 4px solid #000000;
+    flex-shrink: 0;
+    background: #FFFFFF;
+  }}
+  .next-week-label {{
+    background: #000000;
+    color: #FFFFFF;
+    border-right: 2px solid #000000;
+    font-size: 15px;
+    font-weight: 900;
+    letter-spacing: 0.5px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    line-height: 1.25;
+    padding: 6px;
+  }}
+  .next-day-cell {{
+    border-right: 2px solid #000000;
+    padding: 6px 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    overflow: hidden;
+  }}
+  .next-day-cell:last-child {{ border-right: none; }}
+  .next-day-header {{
+    font-size: 16px;
+    font-weight: 900;
+    letter-spacing: 0.4px;
+    padding-bottom: 3px;
+    margin-bottom: 1px;
+    border-bottom: 2px solid #000000;
+  }}
+  .next-item {{
+    font-size: 15px;
+    font-weight: 700;
+    line-height: 1.2;
+    padding: 3px 5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  .next-item.all-day {{
+    border: 1.5px solid #000000;
+    font-weight: 800;
+  }}
+  .next-item.timed {{
+    background: #FFFFFF;
+    border-top: 1px solid #000000;
+    border-right: 1px solid #000000;
+    border-bottom: 1px solid #000000;
+  }}
+  .next-time {{
+    font-weight: 900;
+    margin-right: 3px;
+  }}
+  .next-more {{
+    font-size: 14px;
+    font-weight: 800;
+    padding-left: 2px;
   }}
 </style>
 </head>
@@ -469,6 +617,8 @@ def build_html(now: datetime, monday: date, all_day_by_day: dict, timed_by_day: 
     </div>
     {''.join(day_timelines_html)}
   </div>
+
+  {next_week_row_html}
 </body>
 </html>"""
 
@@ -477,25 +627,21 @@ def main():
     now = datetime.now(TIMEZONE)
     loaded_cals = load_calendars()
 
-    targets = [
-        (0, "This Week", "calendar.png"),
-        (1, "Next Week", "calendar_next.png"),
-    ]
+    if ROLLING_7_DAYS:
+        start_date = now.date()
+    else:
+        start_date = (now - timedelta(days=now.weekday())).date()
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch()
-        page = browser.new_page(viewport={"width": WIDTH, "height": HEIGHT})
+    all_day_by_day, timed_by_day = extract_range_events(loaded_cals, start_date, num_days=7)
 
-        for offset, label, filename in targets:
-            monday, start_dt, end_dt = get_week_bounds(now, week_offset=offset)
-            all_day_by_day, timed_by_day = extract_week_events(loaded_cals, monday, start_dt, end_dt)
-            html_content = build_html(now, monday, all_day_by_day, timed_by_day, label)
-            page.set_content(html_content, wait_until="load")
-            page.screenshot(path=filename, full_page=False)
-            print(f"Saved {filename} ({WIDTH}x{HEIGHT})")
+    if SHOW_NEXT_WEEK_STRIP:
+        next_start = start_date + timedelta(days=7)
+        next_all_day, next_timed = extract_range_events(loaded_cals, next_start, num_days=7)
+    else:
+        next_start, next_all_day, next_timed = None, {}, {}
 
-        browser.close()
-
-
-if __name__ == "__main__":
-    main()
+    html_content = build_html(
+        now,
+        start_date,
+        all_day_by_day,
+        timed_by
